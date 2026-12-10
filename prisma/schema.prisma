@@ -1,0 +1,507 @@
+// DriveNest data model. See docs/DEVELOPER_GUIDE.md for what each table is for.
+// Money is whole cents (integers) in the car's own currency. Rental days are calendar dates (Africa/Harare).
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+/// Every member can rent. Listing cars is switched on per account by becoming a host (see HostStatus).
+enum Role {
+  MEMBER
+  ADMIN
+}
+
+enum UserStatus {
+  ACTIVE
+  SUSPENDED
+}
+
+/// Hosting. Cars are public only while the host is ACTIVE.
+enum HostStatus {
+  NONE
+  /// Applied, waiting for an admin to check their documents
+  PENDING
+  ACTIVE
+  REJECTED
+  SUSPENDED
+}
+
+/// A renter's driver's licence check, done by an admin from the uploaded photo.
+enum LicenceStatus {
+  NONE
+  PENDING
+  VERIFIED
+  REJECTED
+}
+
+enum DocKind {
+  NATIONAL_ID
+  DRIVERS_LICENCE
+  VEHICLE_REGISTRATION
+  INSURANCE
+  BUSINESS_REGISTRATION
+}
+
+enum Currency {
+  USD
+  /// Zimbabwe Gold (ZiG)
+  ZWG
+}
+
+enum BodyType {
+  SEDAN
+  HATCHBACK
+  SUV
+  PICKUP
+  MINIBUS
+  VAN
+  LUXURY
+}
+
+enum Transmission {
+  AUTOMATIC
+  MANUAL
+}
+
+enum Fuel {
+  PETROL
+  DIESEL
+  HYBRID
+  ELECTRIC
+}
+
+enum CarStatus {
+  DRAFT
+  LISTED
+  /// Hidden by the host for now
+  PAUSED
+  /// Hidden by an admin
+  SUSPENDED
+}
+
+enum BookingStatus {
+  /// Waiting for the host to accept
+  REQUESTED
+  /// Accepted. The dates are held for this renter.
+  CONFIRMED
+  /// Car handed over, on the road
+  ACTIVE
+  /// Car returned
+  COMPLETED
+  DECLINED
+  CANCELLED
+  /// The host did not answer in time
+  EXPIRED
+}
+
+enum PaymentMethod {
+  CASH
+  ECOCASH
+  BANK_TRANSFER
+  OTHER
+}
+
+enum PaymentStatus {
+  UNPAID
+  PAID
+  REFUNDED
+}
+
+enum DepositStatus {
+  NONE
+  HELD
+  RETURNED
+  /// Some or all kept for damage, fuel or extra km (see Booking.depositKeptCents)
+  PART_KEPT
+}
+
+enum CodePurpose {
+  RESET
+  PHONE
+}
+
+enum Channel {
+  EMAIL
+  SMS
+  WHATSAPP
+}
+
+enum OutboxStatus {
+  QUEUED
+  SENT
+  FAILED
+  /// No provider configured for this channel
+  SKIPPED
+}
+
+model User {
+  id              String        @id @default(cuid())
+  name            String        @db.VarChar(120)
+  email           String        @unique @db.VarChar(200)
+  phone           String        @db.VarChar(30)
+  passwordHash    String
+  role            Role          @default(MEMBER)
+  status          UserStatus    @default(ACTIVE)
+  phoneVerifiedAt DateTime?
+  alertsPhone     Boolean       @default(true)
+  alertsEmail     Boolean       @default(true)
+  avatarUrl       String?       @db.VarChar(500)
+  province        String?       @db.VarChar(60)
+  city            String?       @db.VarChar(80)
+  dateOfBirth     DateTime?     @db.Date
+
+  /// Driving. The licence photo is a private Document.
+  licenceNumber   String?       @db.VarChar(40)
+  licenceExpiry   DateTime?     @db.Date
+  licenceStatus   LicenceStatus @default(NONE)
+  licenceNote     String?       @db.VarChar(300)
+
+  /// Hosting
+  hostStatus      HostStatus    @default(NONE)
+  hostAppliedAt   DateTime?
+  hostNote        String?       @db.VarChar(500)
+  /// Shown instead of the person's name when set, e.g. a rental company
+  businessName    String?       @db.VarChar(160)
+  bio             String?       @db.VarChar(1000)
+  payEcocash      String?       @db.VarChar(120)
+  payBank         String?       @db.VarChar(500)
+  /// Hours to answer a request before it expires (fewer is better for renters)
+  responseHours   Int           @default(24)
+
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  sessions      Session[]
+  documents     Document[]
+  cars          Car[]
+  trips         Booking[]          @relation("renter")
+  hosted        Booking[]          @relation("host")
+  reviewsGiven  Review[]           @relation("author")
+  reviewsAbout  Review[]           @relation("subject")
+  sent          Message[]          @relation("from")
+  received      Message[]          @relation("to")
+  notifications Notification[]
+  auditLogs     AuditLog[]
+  codes         VerificationCode[]
+  outbox        Outbox[]
+  favourites    Favourite[]
+
+  @@index([role, status])
+  @@index([hostStatus])
+  @@index([licenceStatus])
+}
+
+model Session {
+  /// sha256 of the cookie token, so a database leak does not leak sessions
+  id         String   @id
+  userId     String
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt  DateTime
+  lastSeenAt DateTime @default(now())
+  ip         String?  @db.VarChar(64)
+  userAgent  String?  @db.VarChar(300)
+  createdAt  DateTime @default(now())
+
+  @@index([userId])
+}
+
+/// Identity and vehicle papers. The file is encrypted before it is stored and only the owner and admins can open it.
+model Document {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  carId     String?
+  car       Car?     @relation(fields: [carId], references: [id], onDelete: Cascade)
+  kind      DocKind
+  /// Blob URL or local path of the encrypted bytes
+  storageKey String  @db.VarChar(500)
+  mime      String   @db.VarChar(60)
+  bytes     Int
+  createdAt DateTime @default(now())
+
+  @@index([userId, kind])
+  @@index([carId])
+}
+
+model Car {
+  id             String       @id @default(cuid())
+  hostId         String
+  host           User         @relation(fields: [hostId], references: [id], onDelete: Cascade)
+  make           String       @db.VarChar(40)
+  model          String       @db.VarChar(60)
+  year           Int
+  bodyType       BodyType
+  transmission   Transmission
+  fuel           Fuel
+  seats          Int
+  colour         String?      @db.VarChar(30)
+  /// Number plate. Shown to the renter only once a booking is confirmed.
+  plate          String?      @db.VarChar(20)
+  description    String       @db.VarChar(3000)
+  features       String[]
+  province       String       @db.VarChar(60)
+  city           String       @db.VarChar(80)
+  /// Suburb or landmark for pick up, e.g. "Avondale" or "RGM Airport"
+  pickupArea     String       @db.VarChar(120)
+
+  currency       Currency     @default(USD)
+  dayCents       Int
+  /// Off the daily price for trips of 7 days or more
+  weekDiscountPct Int         @default(0)
+  /// Refundable, paid to the host at pick up
+  depositCents   Int          @default(0)
+  /// Free km per day. Null means unlimited.
+  kmPerDay       Int?
+  extraKmCents   Int?
+  /// Null means no driver offered
+  driverDayCents Int?
+  /// Only rented with the host's driver (common for minibuses and luxury cars)
+  driverOnly     Boolean      @default(false)
+  /// Null means no delivery, renter collects at the pick up area
+  deliveryCents  Int?
+  minDays        Int          @default(1)
+  maxDays        Int          @default(30)
+  minAge         Int          @default(23)
+  crossBorder    Boolean      @default(false)
+
+  status         CarStatus    @default(DRAFT)
+  ratingSum      Int          @default(0)
+  ratingCount    Int          @default(0)
+  tripCount      Int          @default(0)
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+
+  photos     CarPhoto[]
+  blocks     CarBlock[]
+  bookings   Booking[]
+  documents  Document[]
+  reviews    Review[]
+  favourites Favourite[]
+  messages   Message[]
+
+  @@index([status, province, city])
+  @@index([hostId])
+  @@index([bodyType])
+}
+
+model CarPhoto {
+  id    String @id @default(cuid())
+  carId String
+  car   Car    @relation(fields: [carId], references: [id], onDelete: Cascade)
+  url   String @db.VarChar(500)
+  sort  Int    @default(0)
+
+  @@index([carId, sort])
+}
+
+/// Dates the host has closed (service, own use). End date is the first free day.
+model CarBlock {
+  id        String   @id @default(cuid())
+  carId     String
+  car       Car      @relation(fields: [carId], references: [id], onDelete: Cascade)
+  startDate DateTime @db.Date
+  endDate   DateTime @db.Date
+  note      String?  @db.VarChar(120)
+  createdAt DateTime @default(now())
+
+  @@index([carId, startDate])
+}
+
+/// One rental. Prices are copied in when the request is made, so later price changes never touch it.
+/// startDate is the pick up day, endDate the return day. Two CONFIRMED or ACTIVE bookings of one car
+/// can never overlap: a Postgres exclusion constraint enforces it (see the init migration).
+model Booking {
+  id              String        @id @default(cuid())
+  number          String        @unique @db.VarChar(12)
+  carId           String
+  car             Car           @relation(fields: [carId], references: [id], onDelete: Restrict)
+  renterId        String
+  renter          User          @relation("renter", fields: [renterId], references: [id], onDelete: Restrict)
+  hostId          String
+  host            User          @relation("host", fields: [hostId], references: [id], onDelete: Restrict)
+  startDate       DateTime      @db.Date
+  endDate         DateTime      @db.Date
+  status          BookingStatus @default(REQUESTED)
+  statusAt        DateTime      @default(now())
+  /// When an unanswered request expires
+  respondBy       DateTime
+
+  withDriver      Boolean       @default(false)
+  delivery        Boolean       @default(false)
+  deliveryAddress String?       @db.VarChar(300)
+  crossBorder     Boolean       @default(false)
+  destination     String?       @db.VarChar(200)
+  renterNote      String?       @db.VarChar(1000)
+
+  currency        Currency
+  days            Int
+  dayCents        Int
+  subtotalCents   Int
+  discountCents   Int           @default(0)
+  driverCents     Int           @default(0)
+  deliveryCents   Int           @default(0)
+  totalCents      Int
+  depositCents    Int           @default(0)
+  kmPerDay        Int?
+  extraKmCents    Int?
+
+  paymentMethod   PaymentMethod?
+  paymentStatus   PaymentStatus @default(UNPAID)
+  paymentRef      String?       @db.VarChar(120)
+  paidAt          DateTime?
+  depositStatus   DepositStatus @default(NONE)
+  depositKeptCents Int          @default(0)
+  depositNote     String?       @db.VarChar(300)
+
+  pickupKm        Int?
+  pickupFuel      Int?
+  returnKm        Int?
+  returnFuel      Int?
+  returnNote      String?       @db.VarChar(500)
+
+  cancelReason    String?       @db.VarChar(500)
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  events   BookingEvent[]
+  reviews  Review[]
+  messages Message[]
+
+  @@index([renterId, status])
+  @@index([hostId, status])
+  @@index([carId, startDate])
+  @@index([status, respondBy])
+}
+
+model BookingEvent {
+  id        String        @id @default(cuid())
+  bookingId String
+  booking   Booking       @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  status    BookingStatus
+  note      String?       @db.VarChar(500)
+  /// Null when the system did it (expiry)
+  userId    String?
+  createdAt DateTime      @default(now())
+
+  @@index([bookingId, createdAt])
+}
+
+/// Both sides review each other after a completed trip. Renter reviews also count towards the car.
+model Review {
+  id        String   @id @default(cuid())
+  bookingId String
+  booking   Booking  @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  authorId  String
+  author    User     @relation("author", fields: [authorId], references: [id], onDelete: Cascade)
+  subjectId String
+  subject   User     @relation("subject", fields: [subjectId], references: [id], onDelete: Cascade)
+  /// Set when a renter reviews the trip
+  carId     String?
+  car       Car?     @relation(fields: [carId], references: [id], onDelete: Cascade)
+  rating    Int
+  body      String   @db.VarChar(1500)
+  hidden    Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  @@unique([bookingId, authorId])
+  @@index([subjectId, createdAt])
+  @@index([carId, createdAt])
+}
+
+model Favourite {
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  carId     String
+  car       Car      @relation(fields: [carId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+
+  @@id([userId, carId])
+}
+
+model Message {
+  id        String    @id @default(cuid())
+  fromId    String
+  from      User      @relation("from", fields: [fromId], references: [id], onDelete: Cascade)
+  toId      String
+  to        User      @relation("to", fields: [toId], references: [id], onDelete: Cascade)
+  body      String    @db.VarChar(2000)
+  bookingId String?
+  booking   Booking?  @relation(fields: [bookingId], references: [id], onDelete: SetNull)
+  carId     String?
+  car       Car?      @relation(fields: [carId], references: [id], onDelete: SetNull)
+  readAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([toId, readAt])
+  @@index([fromId, toId, createdAt])
+}
+
+model Notification {
+  id        String    @id @default(cuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  title     String    @db.VarChar(160)
+  body      String    @db.VarChar(500)
+  href      String?   @db.VarChar(300)
+  readAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId, readAt, createdAt])
+}
+
+model AuditLog {
+  id        String   @id @default(cuid())
+  userId    String?
+  user      User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  action    String   @db.VarChar(80)
+  target    String?  @db.VarChar(200)
+  detail    Json?
+  ip        String?  @db.VarChar(64)
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([userId, createdAt])
+}
+
+model RateLimit {
+  key     String   @id @db.VarChar(200)
+  count   Int
+  resetAt DateTime
+}
+
+model VerificationCode {
+  /// The ticket in the URL. Random, not guessable.
+  id        String      @id
+  userId    String
+  user      User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  purpose   CodePurpose
+  codeHash  String      @db.VarChar(64)
+  attempts  Int         @default(0)
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime    @default(now())
+
+  @@index([userId, purpose])
+}
+
+model Outbox {
+  id        String       @id @default(cuid())
+  userId    String?
+  user      User?        @relation(fields: [userId], references: [id], onDelete: SetNull)
+  channel   Channel
+  to        String       @db.VarChar(200)
+  subject   String?      @db.VarChar(200)
+  body      String       @db.VarChar(2000)
+  status    OutboxStatus @default(QUEUED)
+  attempts  Int          @default(0)
+  error     String?      @db.VarChar(500)
+  sentAt    DateTime?
+  createdAt DateTime     @default(now())
+
+  @@index([status, createdAt])
+}
